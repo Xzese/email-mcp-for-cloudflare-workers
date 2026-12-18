@@ -1,0 +1,20 @@
+{
+    "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+    "enabledManagers": ["nodenv"],
+    "automerge": false,
+    "automergeType": "pr",
+    "platformAutomerge": true,
+    "packageRules": [
+        {
+            "matchManagers": ["nodenv"],
+            "matchPackageNames": ["node"],
+            "allowedVersions": ">=22.0.0 <23.0.0"
+        },
+        {
+            "matchManagers": ["nodenv"],
+            "matchPackageNames": ["node"],
+            "matchUpdateTypes": ["minor", "patch"],
+            "automerge": true
+        }
+    ]
+}
