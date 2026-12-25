@@ -42,12 +42,12 @@
 		"type-check": "tsc --noEmit"
 	},
 	"dependencies": {
-		"@modelcontextprotocol/sdk": "1.32.2",
-		"@modelcontextprotocol/server": "2.4.0",
-		"agents": "^0.36.2",
-		"hono": "^5.0.3",
+		"@modelcontextprotocol/sdk": "1.32.3",
+		"@modelcontextprotocol/server": "2.6.0",
+		"agents": "^0.37.1",
+		"hono": "^5.0.4",
 		"jose": "^6.3.1",
-		"mailparser": "^3.15.5",
+		"mailparser": "^3.15.7",
 		"zod": "^4.6.7"
 	},
 	"devDependencies": {
