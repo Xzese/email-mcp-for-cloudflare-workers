@@ -42,8 +42,8 @@
 		"type-check": "tsc --noEmit"
 	},
 	"dependencies": {
-		"@modelcontextprotocol/sdk": "1.32.3",
-		"@modelcontextprotocol/server": "2.6.0",
+		"@modelcontextprotocol/sdk": "1.32.2",
+		"@modelcontextprotocol/server": "2.4.0",
 		"agents": "^0.37.1",
 		"hono": "^5.0.4",
 		"jose": "^6.3.1",
