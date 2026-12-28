@@ -15,6 +15,9 @@ class_name = "MyMCP"
 binding = "EMAIL_KV"
 id = "replace-with-your-kv-namespace-id"
 
+[browser]
+binding = "BROWSER"
+
 [vars]
 TEAM_DOMAIN = "https://your-team.cloudflareaccess.com"
 POLICY_AUD = "replace-with-your-access-application-aud-tag"

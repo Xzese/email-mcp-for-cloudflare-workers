@@ -39,6 +39,9 @@ export function buildCloudflareConfig(environment = process.env) {
 				id: kvNamespaceId,
 			},
 		],
+		browser: {
+			binding: "BROWSER",
+		},
 		observability: {
 			enabled: true,
 		},

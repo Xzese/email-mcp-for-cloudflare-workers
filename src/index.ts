@@ -163,10 +163,14 @@ export class MyMCP extends McpAgent<MailEnv> {
 	async init() {
 		const env = (this as unknown as { env: MailEnv }).env;
 		const store = new AccountStore(env.EMAIL_KV, env.CREDENTIAL_ENCRYPTION_KEY);
-		const mail = new MailService(store, {
-			clientId: env.OUTLOOK_CLIENT_ID,
-			clientSecret: env.OUTLOOK_CLIENT_SECRET,
-		});
+		const mail = new MailService(
+			store,
+			{
+				clientId: env.OUTLOOK_CLIENT_ID,
+				clientSecret: env.OUTLOOK_CLIENT_SECRET,
+			},
+			env.BROWSER,
+		);
 		const registerTools = (
 			names: string[],
 			config: any,
@@ -863,6 +867,85 @@ export class MyMCP extends McpAgent<MailEnv> {
 				async ({ accountId, folder, uid, attachmentIndex }: any) =>
 					observeTool(toolName, async () =>
 						text(await mail.getAttachment(accountId, folder, uid, attachmentIndex)),
+					),
+		);
+
+		registerTools(
+			["email_export_message_pdf"],
+			{
+				description:
+					"Export, render, print, or convert one email message to a PDF document as base64 using Cloudflare Browser Run. Requires accountId when needed plus exact folder path and IMAP UID returned by email_search_messages, email_search_all_accounts, or email_get_message_thread. Renders HTML emails with inlined cid: images (or a formatted plain-text fallback) and an optional print header block, always discarding known email tracking pixels, hidden 1x1 trackers, scripts, and private-network URLs. Returns accountId, folder, uid, subject, filename, contentType, size, contentBase64, trackersRemoved, and remoteImagesLoaded. Read-only; do not use for searching messages, reading raw text/HTML, or downloading existing file attachments—use email_get_message or email_get_message_attachment instead.",
+				inputSchema: {
+					...accountSelector,
+					folder: z
+						.string()
+						.default("INBOX")
+						.describe(
+							"Exact IMAP folder path returned by email_list_folders; defaults to INBOX.",
+						),
+					uid: z
+						.number()
+						.int()
+						.positive()
+						.describe(
+							"IMAP UID returned by search/get/thread results; not the email Message-ID header.",
+						),
+					loadRemoteImages: z
+						.boolean()
+						.default(true)
+						.describe(
+							"Whether to load external HTTP/HTTPS images referenced by the HTML email while rendering the PDF. Defaults to true so logos and receipts render automatically; set to false for faster zero-network rendering. Known email trackers and hidden 1x1 tracking pixels are always discarded regardless of this setting.",
+						),
+					includeHeaders: z
+						.boolean()
+						.default(true)
+						.describe(
+							"Whether to include a print header block (Subject, From, To, Cc, Date, and attachment list) above the message body. Defaults to true.",
+						),
+					format: z
+						.enum(["a4", "letter", "legal"])
+						.default("a4")
+						.describe("PDF page size format: a4, letter, or legal. Defaults to a4."),
+					landscape: z
+						.boolean()
+						.default(false)
+						.describe(
+							"Whether to render the PDF in landscape orientation. Defaults to false (portrait).",
+						),
+				},
+				outputSchema: {
+					accountId: z.string(),
+					folder: z.string(),
+					uid: z.number().int(),
+					subject: z.string().optional(),
+					filename: z.string(),
+					contentType: z.literal("application/pdf"),
+					size: z.number().int(),
+					contentBase64: z.string(),
+					trackersRemoved: z.number().int(),
+					remoteImagesLoaded: z.boolean(),
+				},
+				annotations: titled("Export Email as PDF", remoteRead),
+			},
+			(toolName) =>
+				async ({
+					accountId,
+					folder,
+					uid,
+					loadRemoteImages,
+					includeHeaders,
+					format,
+					landscape,
+				}: any) =>
+					observeTool(toolName, async () =>
+						text(
+							await mail.exportMessagePdf(accountId, folder, uid, {
+								loadRemoteImages,
+								includeHeaders,
+								format,
+								landscape,
+							}),
+						),
 					),
 		);
 

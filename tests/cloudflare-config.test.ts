@@ -20,6 +20,7 @@ test("Cloudflare build config preserves dashboard variables and existing secrets
 		"OUTLOOK_CLIENT_SECRET",
 	]);
 	assert.deepEqual(config.kv_namespaces, [{ binding: "EMAIL_KV", id: namespaceId }]);
+	assert.deepEqual(config.browser, { binding: "BROWSER" });
 	assert.deepEqual(config.durable_objects.bindings, [
 		{ name: "MCP_OBJECT", class_name: "MyMCP" },
 	]);

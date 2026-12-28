@@ -5,6 +5,7 @@ import type { AccountStore } from "./account-store";
 import type { MailAccount } from "./types";
 import { NativeImapSession } from "./native-imap";
 import { buildDraftMessage, NativeSmtpSession, type DraftInput } from "./native-smtp";
+import { renderEmailPdf, type BrowserPdfRenderer, type RenderEmailPdfOptions } from "./pdf";
 import { configuredSender, isAccountAddress } from "./sender";
 
 interface CreateDraftInput extends Omit<DraftInput, "to" | "subject"> {
@@ -57,6 +58,7 @@ export class MailService {
 	constructor(
 		private store: AccountStore,
 		private outlookOAuth?: { clientId?: string; clientSecret?: string },
+		private browser?: BrowserPdfRenderer,
 	) {}
 
 	async testConnection(accountId?: string) {
@@ -315,6 +317,27 @@ export class MailService {
 				contentBase64: attachment.content.toString("base64"),
 			};
 		});
+	}
+
+	async exportMessagePdf(
+		accountId: string | undefined,
+		folder: string,
+		uid: number,
+		options?: RenderEmailPdfOptions,
+	) {
+		const { account, parsed } = await this.withImap(accountId, async (session, account) => {
+			const message = await session.getMessage(folder, uid);
+			const parsed = await simpleParser(Buffer.from(message.source));
+			return { account, parsed };
+		});
+		const pdf = await renderEmailPdf(this.browser, parsed, uid, options);
+		return {
+			accountId: account.id,
+			folder,
+			uid,
+			subject: parsed.subject,
+			...pdf,
+		};
 	}
 
 	async mark(
