@@ -57,7 +57,7 @@ Cloudflare dashboard. See [Cloudflare repository builds](#cloudflare-repository-
 - `email_add_account`, `email_list_accounts`, `email_update_account_sender`, `email_remove_account`
 - `email_test_connection`
 - `email_list_folders`, `email_get_mailbox_status`, `email_get_all_account_mailbox_statuses`
-- `email_search_messages`, `email_search_all_accounts`, `email_list_all_inbox_messages`, `email_get_message`, `email_get_message_thread`, `email_get_message_attachment`
+- `email_search_messages`, `email_search_all_accounts`, `email_list_all_inbox_messages`, `email_get_message`, `email_get_message_thread`, `email_get_message_attachment`, `email_export_message_pdf`
 - `email_update_message_flags`, `email_move_messages`, `email_archive_messages`, `email_move_messages_to_trash`, `email_delete_messages_permanently`
 - `email_create_message_draft`, `email_create_forward_draft`, `email_update_message_draft`, `email_send_draft`
 
@@ -400,6 +400,15 @@ and `UIDVALIDITY` values for one folder.
 
 `email_get_message` includes a zero-based `attachmentIndex` for every attachment. Pass the folder, IMAP UID,
 and index to `email_get_message_attachment` to retrieve its raw bytes as `contentBase64`.
+
+`email_export_message_pdf` renders one email message (by folder and IMAP UID) to a PDF document
+via Cloudflare Browser Run (`BROWSER` binding) and returns `filename`, `contentType`, `size`,
+`contentBase64`, `trackersRemoved`, and `remoteImagesLoaded`. Known email tracking pixels,
+hidden 1x1 trackers, scripts, web fonts, and private-network URLs are always stripped and blocked
+at the browser network layer. `loadRemoteImages` defaults to `true` so external receipt/logo images
+render automatically; set it to `false` for faster offline rendering with zero outbound requests.
+Plain-text emails and messages without remaining external resources automatically skip network wait
+to minimize Browser Run usage.
 
 IMAP configuration is required for every account. SMTP is optional; accounts without it can read,
 search, draft, and manage mail but cannot use `email_send_draft`. `email_list_accounts` reports
