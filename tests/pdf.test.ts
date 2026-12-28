@@ -257,6 +257,7 @@ test("prepareEmailHtml with loadRemoteImages: false blocks external images and e
 	assert.equal(request.bestAttempt, true);
 	assert.equal(request.gotoOptions?.waitUntil, "domcontentloaded");
 	assert.equal(request.gotoOptions?.timeout, 5000);
+	assert.equal(request.setExtraHTTPHeaders, undefined);
 	assert.deepEqual(request.rejectRequestPattern, ["^https?://"]);
 	assert.ok(request.rejectResourceTypes?.includes("image"));
 	assert.ok(request.rejectResourceTypes?.includes("stylesheet"));
@@ -294,6 +295,9 @@ test("buildBrowserRunPdfRequest uses fast bounded load options when external ima
 	assert.equal(request.setJavaScriptEnabled, false);
 	assert.equal(request.cacheTTL, 0);
 	assert.equal(request.bestAttempt, true);
+	assert.deepEqual(request.setExtraHTTPHeaders, {
+		Accept: "image/jpeg,image/png,image/gif,*/*;q=0.8",
+	});
 	assert.ok(request.rejectResourceTypes?.includes("script"));
 	assert.ok(request.rejectResourceTypes?.includes("font"));
 	assert.equal(request.rejectResourceTypes?.includes("image"), false);

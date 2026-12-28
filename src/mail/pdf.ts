@@ -357,6 +357,15 @@ export function buildBrowserRunPdfRequest(
 		bestAttempt: true,
 		cacheTTL: 0,
 		actionTimeout: PDF_ACTION_TIMEOUT_MS,
+		...(needsNetwork
+			? {
+					// Prefer JPEG/PNG over WebP/AVIF so Chrome embeds JPEG streams directly
+					// instead of re-encoding WebP/AVIF photos as large lossless RGB in PDFs.
+					setExtraHTTPHeaders: {
+						Accept: "image/jpeg,image/png,image/gif,*/*;q=0.8",
+					},
+				}
+			: {}),
 		viewport: {
 			width: landscape ? 1056 : 800,
 			height: landscape ? 800 : 1056,
