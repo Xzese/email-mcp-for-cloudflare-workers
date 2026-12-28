@@ -401,14 +401,20 @@ and `UIDVALIDITY` values for one folder.
 `email_get_message` includes a zero-based `attachmentIndex` for every attachment. Pass the folder, IMAP UID,
 and index to `email_get_message_attachment` to retrieve its raw bytes as `contentBase64`.
 
-`email_export_message_pdf` renders one email message (by folder and IMAP UID) to a PDF document
-via Cloudflare Browser Run (`BROWSER` binding) and returns `filename`, `contentType`, `size`,
-`contentBase64`, `trackersRemoved`, and `remoteImagesLoaded`. Known email tracking pixels,
-hidden 1x1 trackers, scripts, web fonts, and private-network URLs are always stripped and blocked
-at the browser network layer. `loadRemoteImages` defaults to `true` so external receipt/logo images
-render automatically; set it to `false` for faster offline rendering with zero outbound requests.
-Plain-text emails and messages without remaining external resources automatically skip network wait
-to minimize Browser Run usage.
+`email_export_message_pdf` renders one email message or a batch of up to 20 messages to PDF
+documents via Cloudflare Browser Run (`BROWSER` binding). Supply `uid` (one IMAP UID or up to 20
+UIDs in one account/folder) or `messages` (up to 20 `{ accountId?, folder?, uid }` targets across
+folders or accounts). Single-message exports use Browser Run Quick Actions; multi-message batches
+render all PDFs inside a single Browser Run session (and close the session immediately) so batches
+avoid the Workers Free per-request rate limit without burning idle browser time. Returns `status`,
+`count`, `succeeded`, `failed`, and `documents` with per-message `filename`, `contentType`, `size`,
+`contentBase64`, `trackersRemoved`, `remoteImagesLoaded`, and `error` on failure. Known email
+tracking pixels, hidden 1x1 trackers, scripts, web fonts, and private-network URLs are always
+stripped and blocked at the browser network layer. `loadRemoteImages` defaults to `true` so
+external receipt/logo images render automatically (preferring JPEG/PNG over WebP/AVIF for compact
+PDFs); set it to `false` for faster offline rendering with zero outbound requests. Plain-text
+emails and messages without remaining external resources automatically skip network wait to
+minimize Browser Run usage.
 
 IMAP configuration is required for every account. SMTP is optional; accounts without it can read,
 search, draft, and manage mail but cannot use `email_send_draft`. `email_list_accounts` reports

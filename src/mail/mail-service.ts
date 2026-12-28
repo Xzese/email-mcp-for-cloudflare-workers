@@ -5,7 +5,13 @@ import type { AccountStore } from "./account-store";
 import type { MailAccount } from "./types";
 import { NativeImapSession } from "./native-imap";
 import { buildDraftMessage, NativeSmtpSession, type DraftInput } from "./native-smtp";
-import { renderEmailPdf, type BrowserPdfRenderer, type RenderEmailPdfOptions } from "./pdf";
+import {
+	renderEmailPdf,
+	renderEmailPdfBatch,
+	type BatchEmailPdfInput,
+	type BrowserPdfRenderer,
+	type RenderEmailPdfOptions,
+} from "./pdf";
 import { configuredSender, isAccountAddress } from "./sender";
 
 interface CreateDraftInput extends Omit<DraftInput, "to" | "subject"> {
@@ -320,23 +326,194 @@ export class MailService {
 	}
 
 	async exportMessagePdf(
-		accountId: string | undefined,
-		folder: string,
-		uid: number,
+		targets: Array<{ accountId?: string; folder: string; uid: number }>,
 		options?: RenderEmailPdfOptions,
 	) {
-		const { account, parsed } = await this.withImap(accountId, async (session, account) => {
-			const message = await session.getMessage(folder, uid);
-			const parsed = await simpleParser(Buffer.from(message.source));
-			return { account, parsed };
+		if (targets.length === 0) throw new Error("Provide at least one message to export");
+		if (targets.length === 1) {
+			const target = targets[0];
+			const { account, parsed } = await this.withImap(
+				target.accountId,
+				async (session, account) => {
+					const message = await session.getMessage(target.folder, target.uid);
+					const parsed = await simpleParser(Buffer.from(message.source));
+					return { account, parsed };
+				},
+			);
+			const pdf = await renderEmailPdf(this.browser, parsed, target.uid, options);
+			return {
+				status: "ok" as const,
+				count: 1,
+				succeeded: 1,
+				failed: 0,
+				documents: [
+					{
+						accountId: account.id,
+						folder: target.folder,
+						uid: target.uid,
+						ok: true as const,
+						subject: parsed.subject,
+						...pdf,
+					},
+				],
+			};
+		}
+
+		type ExportDocumentResult =
+			| {
+					accountId: string;
+					folder: string;
+					uid: number;
+					ok: true;
+					subject?: string;
+					filename: string;
+					contentType: "application/pdf";
+					size: number;
+					contentBase64: string;
+					trackersRemoved: number;
+					remoteImagesLoaded: boolean;
+			  }
+			| {
+					accountId: string;
+					folder: string;
+					uid: number;
+					ok: false;
+					subject?: string;
+					error: string;
+			  };
+
+		const indexed = targets.map((target, index) => ({
+			id: String(index),
+			index,
+			target,
+		}));
+		const results: Array<ExportDocumentResult | undefined> = new Array(targets.length);
+		const parsedEntries = new Map<
+			string,
+			{ accountId: string; folder: string; uid: number; parsed: ParsedMail }
+		>();
+
+		// Group targets by resolved account so each account uses one IMAP connection.
+		const accountGroups = new Map<string, { account: MailAccount; items: typeof indexed }>();
+		const accountResolutionCache = new Map<string, MailAccount>();
+
+		for (const entry of indexed) {
+			const cacheKey = entry.target.accountId ?? "__default__";
+			try {
+				let account = accountResolutionCache.get(cacheKey);
+				if (!account) {
+					account = await this.authorizedAccount(entry.target.accountId);
+					accountResolutionCache.set(cacheKey, account);
+				}
+				const group = accountGroups.get(account.id);
+				if (group) group.items.push(entry);
+				else accountGroups.set(account.id, { account, items: [entry] });
+			} catch (error) {
+				results[entry.index] = {
+					accountId: entry.target.accountId ?? "",
+					folder: entry.target.folder,
+					uid: entry.target.uid,
+					ok: false,
+					error: errorMessage(error),
+				};
+			}
+		}
+
+		await mapConcurrent([...accountGroups.values()], 3, async ({ account, items }) => {
+			try {
+				await this.withImapAccount(account, async (session) => {
+					for (const entry of items) {
+						try {
+							const message = await session.getMessage(
+								entry.target.folder,
+								entry.target.uid,
+							);
+							const parsed = await simpleParser(Buffer.from(message.source));
+							parsedEntries.set(entry.id, {
+								accountId: account.id,
+								folder: entry.target.folder,
+								uid: entry.target.uid,
+								parsed,
+							});
+						} catch (error) {
+							results[entry.index] = {
+								accountId: account.id,
+								folder: entry.target.folder,
+								uid: entry.target.uid,
+								ok: false,
+								error: errorMessage(error),
+							};
+						}
+					}
+				});
+			} catch (error) {
+				const message = errorMessage(error);
+				for (const entry of items) {
+					if (!results[entry.index] && !parsedEntries.has(entry.id)) {
+						results[entry.index] = {
+							accountId: account.id,
+							folder: entry.target.folder,
+							uid: entry.target.uid,
+							ok: false,
+							error: message,
+						};
+					}
+				}
+			}
 		});
-		const pdf = await renderEmailPdf(this.browser, parsed, uid, options);
+
+		const renderInputs: BatchEmailPdfInput[] = indexed
+			.map((entry) => {
+				const parsedEntry = parsedEntries.get(entry.id);
+				if (!parsedEntry) return undefined;
+				return {
+					id: entry.id,
+					parsed: parsedEntry.parsed,
+					uid: parsedEntry.uid,
+				};
+			})
+			.filter((value): value is BatchEmailPdfInput => Boolean(value));
+
+		if (renderInputs.length > 0) {
+			const rendered = await renderEmailPdfBatch(this.browser, renderInputs, options);
+			for (const entry of rendered) {
+				const index = Number(entry.id);
+				const meta = parsedEntries.get(entry.id)!;
+				if (entry.ok) {
+					results[index] = {
+						accountId: meta.accountId,
+						folder: meta.folder,
+						uid: meta.uid,
+						ok: true,
+						subject: meta.parsed.subject,
+						filename: entry.filename,
+						contentType: entry.contentType,
+						size: entry.size,
+						contentBase64: entry.contentBase64,
+						trackersRemoved: entry.trackersRemoved,
+						remoteImagesLoaded: entry.remoteImagesLoaded,
+					};
+				} else {
+					results[index] = {
+						accountId: meta.accountId,
+						folder: meta.folder,
+						uid: meta.uid,
+						ok: false,
+						subject: meta.parsed.subject,
+						error: entry.error,
+					};
+				}
+			}
+		}
+
+		const documents = results.filter((doc): doc is ExportDocumentResult => Boolean(doc));
+		const succeeded = documents.filter((doc) => doc.ok).length;
 		return {
-			accountId: account.id,
-			folder,
-			uid,
-			subject: parsed.subject,
-			...pdf,
+			status: "ok" as const,
+			count: documents.length,
+			succeeded,
+			failed: documents.length - succeeded,
+			documents,
 		};
 	}
 

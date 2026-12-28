@@ -874,33 +874,65 @@ export class MyMCP extends McpAgent<MailEnv> {
 			["email_export_message_pdf"],
 			{
 				description:
-					"Export, render, print, or convert one email message to a PDF document as base64 using Cloudflare Browser Run. Requires accountId when needed plus exact folder path and IMAP UID returned by email_search_messages, email_search_all_accounts, or email_get_message_thread. Renders HTML emails with inlined cid: images (or a formatted plain-text fallback) and an optional print header block, always discarding known email tracking pixels, hidden 1x1 trackers, scripts, and private-network URLs. Returns accountId, folder, uid, subject, filename, contentType, size, contentBase64, trackersRemoved, and remoteImagesLoaded. Read-only; do not use for searching messages, reading raw text/HTML, or downloading existing file attachments—use email_get_message or email_get_message_attachment instead.",
+					"Export, render, print, or convert one email message or a batch of up to 20 messages to PDF documents as base64 using Cloudflare Browser Run. Supply either uid (one IMAP UID or up to 20 IMAP UIDs in one account and folder) OR messages (up to 20 { accountId?, folder?, uid } items across folders or accounts) using IDs returned by email_search_messages, email_search_all_accounts, or email_get_message_thread. Prefer batching multiple emails in one call: batches render all PDFs in a single Browser Run session to avoid per-request rate limits. Renders HTML emails with inlined cid: images (or a formatted plain-text fallback) and an optional print header block, always discarding known email tracking pixels, hidden 1x1 trackers, scripts, and private-network URLs. Returns status, count, succeeded, failed, and documents with per-message filename, contentType, size, contentBase64, trackersRemoved, remoteImagesLoaded, and error on failure. Read-only; do not use for searching messages, reading raw text/HTML, or downloading existing file attachments—use email_get_message or email_get_message_attachment instead.",
 				inputSchema: {
 					...accountSelector,
 					folder: z
 						.string()
 						.default("INBOX")
 						.describe(
-							"Exact IMAP folder path returned by email_list_folders; defaults to INBOX.",
+							"Exact IMAP folder path returned by email_list_folders; defaults to INBOX. Applies to uid and as the default folder for messages entries that omit folder.",
 						),
 					uid: z
-						.number()
-						.int()
-						.positive()
+						.union([
+							z.number().int().positive(),
+							z.array(z.number().int().positive()).min(1).max(20),
+						])
+						.optional()
 						.describe(
-							"IMAP UID returned by search/get/thread results; not the email Message-ID header.",
+							"One IMAP UID or up to 20 IMAP UIDs in folder (returned by search/get/thread results; not Message-ID headers). Provide either uid or messages, not both.",
+						),
+					messages: z
+						.array(
+							z.object({
+								accountId: z
+									.string()
+									.optional()
+									.describe(
+										"Optional configured account ID from email_list_accounts; defaults to top-level accountId or the sole configured account.",
+									),
+								folder: z
+									.string()
+									.optional()
+									.describe(
+										"Optional exact IMAP folder path from email_list_folders; defaults to top-level folder (INBOX).",
+									),
+								uid: z
+									.number()
+									.int()
+									.positive()
+									.describe(
+										"IMAP UID returned by search/get/thread results; not the email Message-ID header.",
+									),
+							}),
+						)
+						.min(1)
+						.max(20)
+						.optional()
+						.describe(
+							"Up to 20 messages across folders or accounts to export in one Browser Run session. Provide either messages or uid, not both.",
 						),
 					loadRemoteImages: z
 						.boolean()
 						.default(true)
 						.describe(
-							"Whether to load external HTTP/HTTPS images referenced by the HTML email while rendering the PDF. Defaults to true so logos and receipts render automatically; set to false for faster zero-network rendering. Known email trackers and hidden 1x1 tracking pixels are always discarded regardless of this setting.",
+							"Whether to load external HTTP/HTTPS images referenced by the HTML email while rendering PDFs. Defaults to true so logos and receipts render automatically; set to false for faster zero-network rendering. Known email trackers and hidden 1x1 tracking pixels are always discarded regardless of this setting.",
 						),
 					includeHeaders: z
 						.boolean()
 						.default(true)
 						.describe(
-							"Whether to include a print header block (Subject, From, To, Cc, Date, and attachment list) above the message body. Defaults to true.",
+							"Whether to include a print header block (Subject, From, To, Cc, Date, and attachment list) above each message body. Defaults to true.",
 						),
 					format: z
 						.enum(["a4", "letter", "legal"])
@@ -910,20 +942,30 @@ export class MyMCP extends McpAgent<MailEnv> {
 						.boolean()
 						.default(false)
 						.describe(
-							"Whether to render the PDF in landscape orientation. Defaults to false (portrait).",
+							"Whether to render PDFs in landscape orientation. Defaults to false (portrait).",
 						),
 				},
 				outputSchema: {
-					accountId: z.string(),
-					folder: z.string(),
-					uid: z.number().int(),
-					subject: z.string().optional(),
-					filename: z.string(),
-					contentType: z.literal("application/pdf"),
-					size: z.number().int(),
-					contentBase64: z.string(),
-					trackersRemoved: z.number().int(),
-					remoteImagesLoaded: z.boolean(),
+					status: z.literal("ok"),
+					count: z.number().int(),
+					succeeded: z.number().int(),
+					failed: z.number().int(),
+					documents: z.array(
+						z.object({
+							accountId: z.string(),
+							folder: z.string(),
+							uid: z.number().int(),
+							ok: z.boolean(),
+							subject: z.string().optional(),
+							filename: z.string().optional(),
+							contentType: z.literal("application/pdf").optional(),
+							size: z.number().int().optional(),
+							contentBase64: z.string().optional(),
+							trackersRemoved: z.number().int().optional(),
+							remoteImagesLoaded: z.boolean().optional(),
+							error: z.string().optional(),
+						}),
+					),
 				},
 				annotations: titled("Export Email as PDF", remoteRead),
 			},
@@ -932,21 +974,38 @@ export class MyMCP extends McpAgent<MailEnv> {
 					accountId,
 					folder,
 					uid,
+					messages,
 					loadRemoteImages,
 					includeHeaders,
 					format,
 					landscape,
 				}: any) =>
-					observeTool(toolName, async () =>
-						text(
-							await mail.exportMessagePdf(accountId, folder, uid, {
+					observeTool(toolName, async () => {
+						if (uid !== undefined && messages !== undefined)
+							throw new Error("Provide either uid or messages, not both");
+						if (uid === undefined && messages === undefined)
+							throw new Error("Provide either uid or messages");
+						const targets =
+							messages !== undefined
+								? messages.map((item: any) => ({
+										accountId: item.accountId ?? accountId,
+										folder: item.folder ?? folder,
+										uid: item.uid,
+									}))
+								: (Array.isArray(uid) ? uid : [uid]).map((itemUid: number) => ({
+										accountId,
+										folder,
+										uid: itemUid,
+									}));
+						return text(
+							await mail.exportMessagePdf(targets, {
 								loadRemoteImages,
 								includeHeaders,
 								format,
 								landscape,
 							}),
-						),
-					),
+						);
+					}),
 		);
 
 		registerTools(
