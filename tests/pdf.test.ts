@@ -3,6 +3,7 @@ import { Buffer } from "node:buffer";
 import test from "node:test";
 import type { ParsedMail } from "mailparser";
 import {
+	buildBrowserRunBatchPdfScript,
 	buildBrowserRunPdfRequest,
 	buildPdfFilename,
 	isBlockedNetworkUrl,
@@ -10,6 +11,7 @@ import {
 	isTrackingUrl,
 	prepareEmailHtml,
 	renderEmailPdf,
+	renderEmailPdfBatch,
 	type BrowserPdfRenderer,
 } from "../src/mail/pdf.ts";
 
@@ -376,4 +378,101 @@ test("buildPdfFilename sanitizes subjects and falls back to UID when subject is 
 		"2026-12-28-invoice-42-cafe-co.pdf",
 	);
 	assert.equal(buildPdfFilename("   ", undefined, 99), "email-uid-99.pdf");
+});
+
+test("buildBrowserRunBatchPdfScript generates valid JS with network filtering and JPEG Accept header", () => {
+	const item1 = prepareEmailHtml(
+		makeParsedMail({
+			html: '<p>One</p><img src="https://cdn.example.com/logo.png" width="200" height="40">',
+		}),
+	);
+	const item2 = prepareEmailHtml(makeParsedMail({ html: false, text: "Plain two\u2028line" }));
+	const code = buildBrowserRunBatchPdfScript(
+		[
+			{ id: "0", prepared: item1 },
+			{ id: "1", prepared: item2 },
+		],
+		{ format: "letter", landscape: true },
+	);
+
+	// Ensure the generated async function expression parses as valid JS.
+	const parsedFn = new Function(`return (${code});`);
+	assert.equal(typeof parsedFn(), "function");
+	assert.match(code, /image\/jpeg,image\/png,image\/gif/);
+	assert.match(code, /"format":"letter"/);
+	assert.match(code, /"landscape":true/);
+	assert.match(code, /browser\?\.close\(\)/);
+});
+
+test("renderEmailPdfBatch uses quickAction for single messages and script() with closeSession for batches", async () => {
+	const fakePdfBytes = new TextEncoder().encode("%PDF-1.4\n%batch\n");
+	const fakePdfBase64 = Buffer.from(fakePdfBytes).toString("base64");
+	let quickActionCalls = 0;
+	let scriptCalls = 0;
+	let closedSessionId: string | undefined;
+
+	const fakeBrowser: BrowserPdfRenderer = {
+		async quickAction() {
+			quickActionCalls += 1;
+			return new Response(fakePdfBytes, { status: 200 });
+		},
+		async script(_code, options) {
+			scriptCalls += 1;
+			assert.equal(options?.library, "puppeteer");
+			assert.equal(options?.timeout, 30000);
+			return new Response(
+				JSON.stringify({
+					success: true,
+					result: [
+						{
+							id: "0",
+							ok: true,
+							size: fakePdfBytes.byteLength,
+							contentBase64: fakePdfBase64,
+						},
+						{ id: "1", ok: false, error: "Page failed" },
+					],
+				}),
+				{
+					status: 200,
+					headers: {
+						"Content-Type": "application/json",
+						"cf-browser-session-id": "sess-123",
+					},
+				},
+			);
+		},
+		async closeSession(sessionId) {
+			closedSessionId = sessionId;
+			return { status: "closed" };
+		},
+	};
+
+	// Single item uses quickAction, not script()
+	const single = await renderEmailPdfBatch(fakeBrowser, [
+		{ id: "0", parsed: makeParsedMail({ subject: "Single" }), uid: 10 },
+	]);
+	assert.equal(quickActionCalls, 1);
+	assert.equal(scriptCalls, 0);
+	assert.equal(single.length, 1);
+	assert.equal(single[0].ok, true);
+
+	// Multi-item batch uses script() in a single session and closes it
+	const batch = await renderEmailPdfBatch(fakeBrowser, [
+		{ id: "0", parsed: makeParsedMail({ subject: "First" }), uid: 11 },
+		{ id: "1", parsed: makeParsedMail({ subject: "Second" }), uid: 12 },
+	]);
+	assert.equal(quickActionCalls, 1);
+	assert.equal(scriptCalls, 1);
+	assert.equal(closedSessionId, "sess-123");
+	assert.equal(batch.length, 2);
+	assert.equal(batch[0].ok, true);
+	if (batch[0].ok) {
+		assert.equal(batch[0].filename, "2026-12-28-first.pdf");
+		assert.equal(batch[0].contentBase64, fakePdfBase64);
+	}
+	assert.equal(batch[1].ok, false);
+	if (!batch[1].ok) {
+		assert.equal(batch[1].error, "Page failed");
+	}
 });

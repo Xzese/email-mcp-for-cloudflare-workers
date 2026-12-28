@@ -5,7 +5,19 @@ export type PdfPageFormat = "a4" | "letter" | "legal";
 
 export interface BrowserPdfRenderer {
 	quickAction(action: "pdf", options: BrowserRunPDFOptions): Promise<Response>;
+	script?(code: string, options?: BrowserRunScriptOptions): Promise<Response>;
+	closeSession?(sessionId: string): Promise<BrowserRunCloseSessionResult>;
 }
+
+export interface BatchEmailPdfInput {
+	id: string;
+	parsed: ParsedMail;
+	uid: number;
+}
+
+export type BatchEmailPdfResult =
+	| ({ id: string; ok: true } & RenderedEmailPdf)
+	| { id: string; ok: false; error: string };
 
 export interface RenderEmailPdfOptions {
 	loadRemoteImages?: boolean;
@@ -179,6 +191,13 @@ const BROWSER_RUN_REJECT_PATTERNS: string[] = [
 const OFFLINE_GOTO_TIMEOUT_MS = 5000;
 const REMOTE_GOTO_TIMEOUT_MS = 6000;
 const PDF_ACTION_TIMEOUT_MS = 10000;
+const PREFERRED_IMAGE_ACCEPT_HEADER = "image/jpeg,image/png,image/gif,*/*;q=0.8";
+const PDF_MARGIN = {
+	top: "12mm",
+	right: "12mm",
+	bottom: "12mm",
+	left: "12mm",
+} as const;
 
 export function isBlockedNetworkUrl(rawUrl: string): boolean {
 	const parsed = parseHttpUrl(rawUrl);
@@ -362,7 +381,7 @@ export function buildBrowserRunPdfRequest(
 					// Prefer JPEG/PNG over WebP/AVIF so Chrome embeds JPEG streams directly
 					// instead of re-encoding WebP/AVIF photos as large lossless RGB in PDFs.
 					setExtraHTTPHeaders: {
-						Accept: "image/jpeg,image/png,image/gif,*/*;q=0.8",
+						Accept: PREFERRED_IMAGE_ACCEPT_HEADER,
 					},
 				}
 			: {}),
@@ -384,15 +403,231 @@ export function buildBrowserRunPdfRequest(
 			printBackground: true,
 			preferCSSPageSize: false,
 			tagged: false,
-			margin: {
-				top: "12mm",
-				right: "12mm",
-				bottom: "12mm",
-				left: "12mm",
-			},
+			margin: { ...PDF_MARGIN },
 			timeout: PDF_ACTION_TIMEOUT_MS,
 		},
 	};
+}
+
+export function buildBrowserRunBatchPdfScript(
+	items: Array<{ id: string; prepared: PreparedEmailHtml }>,
+	options: RenderEmailPdfOptions = {},
+): string {
+	const format: PdfPageFormat = options.format ?? "a4";
+	const landscape = options.landscape ?? false;
+	const viewport = {
+		width: landscape ? 1056 : 800,
+		height: landscape ? 800 : 1056,
+	};
+	const pdfOptions = {
+		format,
+		landscape,
+		printBackground: true,
+		preferCSSPageSize: false,
+		tagged: false,
+		margin: { ...PDF_MARGIN },
+		timeout: PDF_ACTION_TIMEOUT_MS,
+	};
+	const serializedItems = serializeJsValue(
+		items.map((item) => ({
+			id: item.id,
+			html: item.prepared.html,
+			needsNetwork: item.prepared.hasExternalResources,
+		})),
+	);
+	const serializedRejectPatterns = serializeJsValue(BROWSER_RUN_REJECT_PATTERNS);
+	const serializedRejectTypes = serializeJsValue(ALWAYS_REJECT_RESOURCE_TYPES);
+	const serializedPdfOptions = serializeJsValue(pdfOptions);
+	const serializedViewport = serializeJsValue(viewport);
+	const serializedAccept = serializeJsValue(PREFERRED_IMAGE_ACCEPT_HEADER);
+
+	return `async ({ browser }) => {
+	const items = ${serializedItems};
+	const rejectPatterns = ${serializedRejectPatterns}.map((p) => new RegExp(p, "i"));
+	const rejectTypes = new Set(${serializedRejectTypes});
+	const pdfOptions = ${serializedPdfOptions};
+	const viewport = ${serializedViewport};
+	const acceptHeader = ${serializedAccept};
+
+	const toBase64 = (raw) => {
+		const bytes = raw instanceof Uint8Array ? raw : new Uint8Array(raw);
+		const chunkSize = 0x8000;
+		let binary = "";
+		for (let i = 0; i < bytes.length; i += chunkSize) {
+			const end = Math.min(i + chunkSize, bytes.length);
+			binary += String.fromCharCode(...bytes.subarray(i, end));
+		}
+		return btoa(binary);
+	};
+
+	const results = [];
+	try {
+		for (const item of items) {
+			let itemPage;
+			try {
+				itemPage = await browser.newPage();
+				await itemPage.setJavaScriptEnabled(false);
+				await itemPage.setViewport(viewport);
+				if (item.needsNetwork) {
+					await itemPage.setExtraHTTPHeaders({ Accept: acceptHeader });
+				}
+				await itemPage.setRequestInterception(true);
+				itemPage.on("request", (req) => {
+					const url = req.url();
+					if (!/^https?:\\/\\//i.test(url)) {
+						req.continue().catch(() => {});
+						return;
+					}
+					if (!item.needsNetwork) {
+						req.abort().catch(() => {});
+						return;
+					}
+					if (rejectTypes.has(req.resourceType()) || rejectPatterns.some((re) => re.test(url))) {
+						req.abort().catch(() => {});
+						return;
+					}
+					req.continue().catch(() => {});
+				});
+				try {
+					await itemPage.setContent(item.html, {
+						waitUntil: item.needsNetwork ? "load" : "domcontentloaded",
+						timeout: item.needsNetwork ? ${REMOTE_GOTO_TIMEOUT_MS} : ${OFFLINE_GOTO_TIMEOUT_MS},
+					});
+				} catch (_timeoutError) {
+					// Best-effort: proceed to print if a slow external image timed out.
+				}
+				const bytes = await itemPage.pdf(pdfOptions);
+				if (!bytes || bytes.length === 0) {
+					results.push({ id: item.id, ok: false, error: "Browser Run returned an empty PDF response" });
+				} else {
+					results.push({
+						id: item.id,
+						ok: true,
+						size: bytes.length,
+						contentBase64: toBase64(bytes),
+					});
+				}
+			} catch (err) {
+				results.push({
+					id: item.id,
+					ok: false,
+					error: err instanceof Error ? err.message : String(err),
+				});
+			} finally {
+				if (itemPage) {
+					try {
+						await itemPage.close();
+					} catch {}
+				}
+			}
+		}
+		return results;
+	} finally {
+		try {
+			await browser?.close();
+		} catch {}
+	}
+}`;
+}
+
+export async function renderEmailPdfBatch(
+	browser: BrowserPdfRenderer | undefined,
+	items: BatchEmailPdfInput[],
+	options: RenderEmailPdfOptions = {},
+): Promise<BatchEmailPdfResult[]> {
+	if (items.length === 0) return [];
+	if (items.length === 1) {
+		const single = items[0];
+		const rendered = await renderEmailPdf(browser, single.parsed, single.uid, options);
+		return [{ id: single.id, ok: true, ...rendered }];
+	}
+	if (!browser || typeof browser.script !== "function") {
+		throw new Error(
+			"Cloudflare Browser Run binding (BROWSER) with script() support is not configured for batch PDF export",
+		);
+	}
+
+	const loadRemoteImages = options.loadRemoteImages ?? true;
+	const preparedItems = items.map((item) => ({
+		item,
+		prepared: prepareEmailHtml(item.parsed, options),
+		filename: buildPdfFilename(item.parsed.subject, item.parsed.date, item.uid),
+	}));
+	const code = buildBrowserRunBatchPdfScript(
+		preparedItems.map(({ item, prepared }) => ({ id: item.id, prepared })),
+		options,
+	);
+	const timeout = Math.min(120000, Math.max(30000, items.length * 10000));
+	const response = await browser.script(code, {
+		library: "puppeteer",
+		timeout,
+	});
+	const sessionId = response.headers.get("cf-browser-session-id");
+
+	try {
+		if (!response.ok) {
+			const details = await response.text().catch(() => "");
+			const snippet = details.trim().slice(0, 300);
+			throw new Error(
+				snippet
+					? `Browser Run batch PDF export failed (HTTP ${response.status}): ${snippet}`
+					: `Browser Run batch PDF export failed (HTTP ${response.status})`,
+			);
+		}
+
+		const payload = (await response.json()) as {
+			success?: boolean;
+			result?: Array<{
+				id: string;
+				ok: boolean;
+				size?: number;
+				contentBase64?: string;
+				error?: string;
+			}>;
+		};
+		if (!payload?.success || !Array.isArray(payload.result)) {
+			throw new Error("Browser Run batch PDF export returned an unexpected response");
+		}
+
+		const byId = new Map(payload.result.map((entry) => [entry.id, entry]));
+		return preparedItems.map(({ item, prepared, filename }) => {
+			const entry = byId.get(item.id);
+			if (!entry) {
+				return {
+					id: item.id,
+					ok: false as const,
+					error: "Browser Run did not return a result for this message",
+				};
+			}
+			if (!entry.ok || !entry.contentBase64 || typeof entry.size !== "number") {
+				return {
+					id: item.id,
+					ok: false as const,
+					error: entry.error || "Browser Run PDF rendering failed for this message",
+				};
+			}
+			return {
+				id: item.id,
+				ok: true as const,
+				filename,
+				contentType: "application/pdf" as const,
+				size: entry.size,
+				contentBase64: entry.contentBase64,
+				trackersRemoved: prepared.trackersRemoved,
+				remoteImagesLoaded: loadRemoteImages,
+			};
+		});
+	} finally {
+		if (sessionId && typeof browser.closeSession === "function") {
+			await browser.closeSession(sessionId).catch(() => {});
+		}
+	}
+}
+
+function serializeJsValue(value: unknown): string {
+	return JSON.stringify(value)
+		.replace(/\u2028/g, "\\u2028")
+		.replace(/\u2029/g, "\\u2029");
 }
 
 export async function renderEmailPdf(
