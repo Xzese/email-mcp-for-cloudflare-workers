@@ -45,6 +45,7 @@
 		"@modelcontextprotocol/sdk": "1.32.2",
 		"@modelcontextprotocol/server": "2.4.0",
 		"agents": "^0.37.1",
+		"aws4fetch": "^1.0.20",
 		"hono": "^5.0.4",
 		"jose": "^6.3.1",
 		"mailparser": "^3.15.7",

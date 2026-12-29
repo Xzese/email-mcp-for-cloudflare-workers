@@ -29,7 +29,7 @@ The Worker connects directly to IMAP and SMTP using Cloudflare outbound TCP sock
 ## Public source, private deployments
 
 This repository publishes the server source under the MIT License. It does not provide a shared,
-publicly accessible email service. Every operator deploys their own Worker, KV namespace,
+publicly accessible email service. Every operator deploys their own Worker, KV namespace, private R2 bucket,
 Cloudflare Access application, Microsoft Entra application, and secrets.
 
 All configured mailboxes share one encrypted account store within a deployment. The server is
@@ -109,7 +109,8 @@ press F5). Wrangler loads the same `.dev.vars` file automatically in the integra
 
 Production authentication is handled by a Cloudflare Access self-hosted application with
 Managed OAuth. The Worker also verifies every `Cf-Access-Jwt-Assertion` signature, issuer, and
-audience before routing a request.
+audience before routing a request. File transfers go directly to private R2 using presigned
+URLs. Keep the entire Worker behind Access.
 
 1. Deploy the Worker once to obtain its `*.workers.dev` hostname. Until Access is configured,
    the placeholder issuer and audience make the Worker fail closed.
@@ -215,6 +216,47 @@ application](https://learn.microsoft.com/en-us/entra/identity-platform/quickstar
 and [OAuth for IMAP and
 SMTP](https://learn.microsoft.com/en-us/exchange/client-developer/legacy-protocols/how-to-authenticate-an-imap-pop-smtp-application-by-using-oauth).
 
+## File transfers
+
+Create a private R2 Standard bucket once and configure automatic cleanup for both prefixes.
+Keep public access disabled. Manual deployments need the `EMAIL_EXPORTS` binding from
+`wrangler.toml`. Repository builds include it automatically.
+
+```bash
+npx wrangler r2 bucket create email-mcp-exports
+npx wrangler r2 bucket lifecycle add email-mcp-exports "Expire generated PDFs after one day" pdf/ --expire-days 1
+npx wrangler r2 bucket lifecycle add email-mcp-exports "Expire attachments after one day" attachments/ --expire-days 1
+npx wrangler r2 bucket lifecycle list email-mcp-exports
+```
+
+Set the Worker secret `R2_ACCOUNT_ID` to the 32-character Cloudflare account ID. Create
+[R2 S3 credentials](https://developers.cloudflare.com/r2/api/tokens/) with **Object Read only**
+limited to `email-mcp-exports`. Store the access key ID and secret access key as Worker secrets
+`R2_ACCESS_KEY_ID` and `R2_SECRET_ACCESS_KEY`. The Worker uploads through its native binding.
+Use the default jurisdiction and keep the bucket name in sync with the signer in `src/transfers.ts`.
+
+`email_export_message_pdf` and `email_get_message_attachment` default to `delivery: "transfer"`.
+This temporarily stores a copy of each successful file under a random object key. Each
+`transfer.url` authorizes GET for one file for five minutes, including retries. Anyone
+with the URL can download it. Keep the entire result out of logs and chat. Files become
+eligible for lifecycle deletion after one day, independently of URL expiry. No Access
+exceptions, Worker download routes, D1 tables or KV transfer records are needed.
+
+Use the attachment result or each successful entry in `documents` as `file`.
+
+```js
+const { url, expiresAt, size } = file.transfer;
+if (Date.now() >= expiresAt) throw new Error("Request a new transfer");
+const response = await fetch(url, { credentials: "omit", redirect: "error" });
+if (!response.ok) throw new Error("Download failed");
+const bytes = await response.arrayBuffer();
+if (bytes.byteLength !== size) throw new Error("Incomplete download");
+```
+
+Clients that expect `contentBase64` must pass `delivery: "base64"` to skip transfer creation
+and R2 storage. Use this mode during local development with simulated R2. Presigned URLs
+point to the real S3 endpoint and cannot retrieve locally simulated objects.
+
 ## Production secret and deployment
 
 Create and fill `wrangler.production.toml` as described above. The public example intentionally
@@ -271,7 +313,7 @@ ignored local `wrangler.production.toml`. Configure the existing Worker as follo
 
 1. Keep these runtime values under **Settings → Variables and Secrets**:
     - Plaintext: `OUTLOOK_CLIENT_ID`, `OUTLOOK_TENANT`, `POLICY_AUD`, and `TEAM_DOMAIN`.
-    - Secret: `CREDENTIAL_ENCRYPTION_KEY` and `OUTLOOK_CLIENT_SECRET`.
+    - Secret: `CREDENTIAL_ENCRYPTION_KEY`, `OUTLOOK_CLIENT_SECRET`, `R2_ACCOUNT_ID`, `R2_ACCESS_KEY_ID`, and `R2_SECRET_ACCESS_KEY`.
 2. Under **Settings → Build → Variables and Secrets**, add a build environment variable named
    `EMAIL_KV_NAMESPACE_ID`, set it to the existing `EMAIL_KV` namespace ID, and enable
    **Encrypt**. Runtime variables from step 1 are not available to repository build commands.
@@ -399,7 +441,7 @@ full message content is required.
 and `UIDVALIDITY` values for one folder.
 
 `email_get_message` includes a zero-based `attachmentIndex` for every attachment. Pass the folder, IMAP UID,
-and index to `email_get_message_attachment` to retrieve its raw bytes as `contentBase64`.
+and index to `email_get_message_attachment` to prepare a [file transfer](#file-transfers).
 
 `email_export_message_pdf` renders one email message or a batch of up to 20 messages to PDF
 documents via Cloudflare Browser Run (`BROWSER` binding). Supply `uid` (one IMAP UID or up to 20
@@ -408,7 +450,7 @@ folders or accounts). Single-message exports use Browser Run Quick Actions; mult
 render all PDFs inside a single Browser Run session (and close the session immediately) so batches
 avoid the Workers Free per-request rate limit without burning idle browser time. Returns `status`,
 `count`, `succeeded`, `failed`, and `documents` with per-message `filename`, `contentType`, `size`,
-`contentBase64`, `trackersRemoved`, `remoteImagesLoaded`, and `error` on failure. Known email
+`transfer` or `contentBase64`, `trackersRemoved`, `remoteImagesLoaded`, and `error` on failure. Known email
 tracking pixels, hidden 1x1 trackers, scripts, web fonts, and private-network URLs are always
 stripped and blocked at the browser network layer. `loadRemoteImages` defaults to `true` so
 external receipt/logo images render automatically (preferring JPEG/PNG over WebP/AVIF for compact
@@ -478,8 +520,7 @@ consent policy. SMTP AUTH must also be enabled for the Exchange Online mailbox i
 
 ## Security
 
-Cloudflare Access authenticates users and enforces the application policy before traffic reaches
-the Worker. The Worker independently validates the Access JWT using the team JWKS, issuer, and
+Cloudflare Access protects MCP, dashboard and OAuth traffic before it reaches the Worker. The Worker independently validates the Access JWT using the team JWKS, issuer, and
 application audience. Mailbox passwords and OAuth tokens are AES-256-GCM encrypted in Workers KV
 and are never returned by account tools. Changing `CREDENTIAL_ENCRYPTION_KEY` makes existing
 stored accounts unreadable.

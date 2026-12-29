@@ -18,8 +18,14 @@ test("Cloudflare build config preserves dashboard variables and existing secrets
 	assert.deepEqual(config.secrets.required, [
 		"CREDENTIAL_ENCRYPTION_KEY",
 		"OUTLOOK_CLIENT_SECRET",
+		"R2_ACCOUNT_ID",
+		"R2_ACCESS_KEY_ID",
+		"R2_SECRET_ACCESS_KEY",
 	]);
 	assert.deepEqual(config.kv_namespaces, [{ binding: "EMAIL_KV", id: namespaceId }]);
+	assert.deepEqual(config.r2_buckets, [
+		{ binding: "EMAIL_EXPORTS", bucket_name: "email-mcp-exports" },
+	]);
 	assert.deepEqual(config.browser, { binding: "BROWSER" });
 	assert.deepEqual(config.durable_objects.bindings, [
 		{ name: "MCP_OBJECT", class_name: "MyMCP" },

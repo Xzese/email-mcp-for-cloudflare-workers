@@ -17,7 +17,13 @@ export function buildCloudflareConfig(environment = process.env) {
 		compatibility_flags: ["nodejs_compat"],
 		keep_vars: true,
 		secrets: {
-			required: ["CREDENTIAL_ENCRYPTION_KEY", "OUTLOOK_CLIENT_SECRET"],
+			required: [
+				"CREDENTIAL_ENCRYPTION_KEY",
+				"OUTLOOK_CLIENT_SECRET",
+				"R2_ACCOUNT_ID",
+				"R2_ACCESS_KEY_ID",
+				"R2_SECRET_ACCESS_KEY",
+			],
 		},
 		migrations: [
 			{
@@ -39,6 +45,7 @@ export function buildCloudflareConfig(environment = process.env) {
 				id: kvNamespaceId,
 			},
 		],
+		r2_buckets: [{ binding: "EMAIL_EXPORTS", bucket_name: "email-mcp-exports" }],
 		browser: {
 			binding: "BROWSER",
 		},

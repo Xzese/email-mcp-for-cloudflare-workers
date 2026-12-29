@@ -4,6 +4,13 @@ import { McpAgent } from "agents/mcp";
 import { createRemoteJWKSet, jwtVerify } from "jose";
 import { z } from "zod";
 import { accessRejection } from "./access";
+import {
+	delivery,
+	transferSchema,
+	deliverAttachment,
+	deliverPdfs,
+	requireSigningConfig,
+} from "./transfers";
 import app from "./app";
 import { AccountStore } from "./mail/account-store";
 import { MailService } from "./mail/mail-service";
@@ -828,9 +835,10 @@ export class MyMCP extends McpAgent<MailEnv> {
 			["email_get_message_attachment"],
 			{
 				description:
-					"Get, retrieve, open, or download one attachment from a message as base64. Requires accountId when needed, exact folder path, IMAP UID, and attachmentIndex returned by email_get_message. Returns attachment metadata and contentBase64 containing raw attachment bytes. Do not use to get message text, HTML, or to search for messages.",
+					"Get, retrieve, open, or download one attachment from a message. Requires accountId when needed, exact folder path, IMAP UID, and attachmentIndex returned by email_get_message. Returns attachment metadata and a five-minute presigned R2 GET URL in transfer.url (anyone with the URL can download) or contentBase64 with delivery=base64. Default transfer delivery temporarily stores the attachment in private R2. Never log the URL. Do not use to get message text, HTML, or to search for messages.",
 				inputSchema: {
 					...accountSelector,
+					delivery,
 					folder: z
 						.string()
 						.default("INBOX")
@@ -859,24 +867,33 @@ export class MyMCP extends McpAgent<MailEnv> {
 					contentType: z.string(),
 					size: z.number().int(),
 					contentId: z.string().optional(),
-					contentBase64: z.string(),
+					contentBase64: z.string().optional(),
+					transfer: transferSchema.optional(),
 				},
-				annotations: titled("Get Email Attachment", remoteRead),
+				annotations: titled("Get Email Attachment", remoteCreate),
 			},
 			(toolName) =>
-				async ({ accountId, folder, uid, attachmentIndex }: any) =>
-					observeTool(toolName, async () =>
-						text(await mail.getAttachment(accountId, folder, uid, attachmentIndex)),
-					),
+				async ({ accountId, folder, uid, attachmentIndex, delivery }: any) =>
+					observeTool(toolName, async () => {
+						if (delivery === "transfer") requireSigningConfig(env);
+						const file = await mail.getAttachment(
+							accountId,
+							folder,
+							uid,
+							attachmentIndex,
+						);
+						return text(await deliverAttachment(env, file, delivery));
+					}),
 		);
 
 		registerTools(
 			["email_export_message_pdf"],
 			{
 				description:
-					"Export, render, print, or convert one email message or a batch of up to 20 messages to PDF documents as base64 using Cloudflare Browser Run. Supply either uid (one IMAP UID or up to 20 IMAP UIDs in one account and folder) OR messages (up to 20 { accountId?, folder?, uid } items across folders or accounts) using IDs returned by email_search_messages, email_search_all_accounts, or email_get_message_thread. Prefer batching multiple emails in one call: batches render all PDFs in a single Browser Run session to avoid per-request rate limits. Renders HTML emails with inlined cid: images (or a formatted plain-text fallback) and an optional print header block, always discarding known email tracking pixels, hidden 1x1 trackers, scripts, and private-network URLs. Returns status, count, succeeded, failed, and documents with per-message filename, contentType, size, contentBase64, trackersRemoved, remoteImagesLoaded, and error on failure. Read-only; do not use for searching messages, reading raw text/HTML, or downloading existing file attachments—use email_get_message or email_get_message_attachment instead.",
+					"Export, render, print, or convert one email message or a batch of up to 20 messages to PDF documents using Cloudflare Browser Run. Supply either uid (one IMAP UID or up to 20 IMAP UIDs in one account and folder) OR messages (up to 20 { accountId?, folder?, uid } items across folders or accounts) using IDs returned by email_search_messages, email_search_all_accounts, or email_get_message_thread. Prefer batching multiple emails in one call: batches render all PDFs in a single Browser Run session to avoid per-request rate limits. Renders HTML emails with inlined cid: images (or a formatted plain-text fallback) and an optional print header block, always discarding known email tracking pixels, hidden 1x1 trackers, scripts, and private-network URLs. Returns status, count, succeeded, failed, and documents with per-message filename, contentType, size, transfer or contentBase64, trackersRemoved, remoteImagesLoaded, and error on failure. Leaves mail unchanged. By default stores PDFs temporarily in private R2 and returns five-minute presigned R2 GET URLs in transfer.url. Anyone with a URL can download that file. Never log URLs. Use delivery=base64 for inline bytes without R2. Do not use for searching messages, reading raw text/HTML, or downloading existing file attachments—use email_get_message or email_get_message_attachment instead.",
 				inputSchema: {
 					...accountSelector,
+					delivery,
 					folder: z
 						.string()
 						.default("INBOX")
@@ -961,13 +978,14 @@ export class MyMCP extends McpAgent<MailEnv> {
 							contentType: z.literal("application/pdf").optional(),
 							size: z.number().int().optional(),
 							contentBase64: z.string().optional(),
+							transfer: transferSchema.optional(),
 							trackersRemoved: z.number().int().optional(),
 							remoteImagesLoaded: z.boolean().optional(),
 							error: z.string().optional(),
 						}),
 					),
 				},
-				annotations: titled("Export Email as PDF", remoteRead),
+				annotations: titled("Export Email as PDF", remoteCreate),
 			},
 			(toolName) =>
 				async ({
@@ -979,6 +997,7 @@ export class MyMCP extends McpAgent<MailEnv> {
 					includeHeaders,
 					format,
 					landscape,
+					delivery,
 				}: any) =>
 					observeTool(toolName, async () => {
 						if (uid !== undefined && messages !== undefined)
@@ -997,13 +1016,15 @@ export class MyMCP extends McpAgent<MailEnv> {
 										folder,
 										uid: itemUid,
 									}));
+						if (delivery === "transfer") requireSigningConfig(env);
+						const result = await mail.exportMessagePdf(targets, {
+							loadRemoteImages,
+							includeHeaders,
+							format,
+							landscape,
+						});
 						return text(
-							await mail.exportMessagePdf(targets, {
-								loadRemoteImages,
-								includeHeaders,
-								format,
-								landscape,
-							}),
+							delivery === "base64" ? result : await deliverPdfs(env, result),
 						);
 					}),
 		);

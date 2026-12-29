@@ -320,7 +320,7 @@ export class MailService {
 				contentType: attachment.contentType,
 				size: attachment.size,
 				contentId: attachment.cid,
-				contentBase64: attachment.content.toString("base64"),
+				bytes: attachment.content,
 			};
 		});
 	}
