@@ -15,6 +15,10 @@ class_name = "MyMCP"
 binding = "EMAIL_KV"
 id = "replace-with-your-kv-namespace-id"
 
+[[r2_buckets]]
+binding = "EMAIL_EXPORTS"
+bucket_name = "email-mcp-exports"
+
 [browser]
 binding = "BROWSER"
 
