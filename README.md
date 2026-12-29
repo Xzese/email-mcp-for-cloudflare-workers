@@ -19,6 +19,7 @@ The Worker connects directly to IMAP and SMTP using Cloudflare outbound TCP sock
 - [Local setup](#local-setup)
 - [Cloudflare Access](#cloudflare-access)
 - [Microsoft Entra app registration for Outlook](#microsoft-entra-app-registration-for-outlook)
+- [File transfers](#file-transfers)
 - [Production secret and deployment](#production-secret-and-deployment)
 - [Connect ChatGPT](#connect-chatgpt)
 - [Cloudflare repository builds](#cloudflare-repository-builds)
@@ -49,8 +50,9 @@ mailbox credentials, or OAuth client secrets.
 
 For repository-connected Cloudflare builds, do not commit or upload
 `wrangler.production.toml`. The build generates an ignored `wrangler.generated.json` containing
-the real KV binding while preserving the runtime variables and secrets already configured in the
-Cloudflare dashboard. See [Cloudflare repository builds](#cloudflare-repository-builds).
+the real KV, R2 (`EMAIL_EXPORTS`), and Browser Run (`BROWSER`) bindings while preserving the
+runtime variables and secrets already configured in the Cloudflare dashboard. See
+[Cloudflare repository builds](#cloudflare-repository-builds).
 
 ## Tools
 
@@ -524,3 +526,12 @@ Cloudflare Access protects MCP, dashboard and OAuth traffic before it reaches th
 application audience. Mailbox passwords and OAuth tokens are AES-256-GCM encrypted in Workers KV
 and are never returned by account tools. Changing `CREDENTIAL_ENCRYPTION_KEY` makes existing
 stored accounts unreadable.
+
+File transfers (`email_export_message_pdf` and `email_get_message_attachment` in default
+`delivery: "transfer"` mode) upload each file under a random UUID key in the private
+`email-mcp-exports` R2 bucket and return a five-minute, `GET`-only presigned URL signed with
+bucket-scoped read-only R2 credentials (`Cache-Control: private, no-store`; attachments served as
+`application/octet-stream` with `Content-Disposition: attachment`). PDF exports disable
+JavaScript, strip known email tracking pixels, scripts, and web fonts, and block private/metadata
+SSRF network targets before rendering. Keep presigned URLs out of logs and shared chats, as anyone
+holding a URL can download that file until it expires.
