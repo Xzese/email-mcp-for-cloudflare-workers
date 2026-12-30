@@ -2,6 +2,7 @@ import { Buffer } from "node:buffer";
 import { AwsClient } from "aws4fetch";
 import { z } from "zod";
 import type { MailService } from "./mail/mail-service.ts";
+import { assertInlineAttachmentSize } from "./mail/safety.ts";
 import type { MailEnv } from "./mail/types.ts";
 
 type Env = Pick<
@@ -47,13 +48,6 @@ async function upload(env: Env, kind: "pdf" | "attachments", bytes: Buffer, file
 		/['()*]/g,
 		(c) => "%" + c.charCodeAt(0).toString(16),
 	);
-	await env.EMAIL_EXPORTS.put(key, bytes, {
-		httpMetadata: {
-			contentType: kind === "pdf" ? "application/pdf" : "application/octet-stream",
-			contentDisposition: "attachment; filename*=UTF-8''" + encoded,
-			cacheControl: "private, no-store",
-		},
-	});
 	const client = new AwsClient({
 		service: "s3",
 		region: "auto",
@@ -67,6 +61,13 @@ async function upload(env: Env, kind: "pdf" | "attachments", bytes: Buffer, file
 	const issuedAt = Math.floor(Date.now() / 1000) * 1000;
 	const datetime = new Date(issuedAt).toISOString().replace(/[:-]|\.000/g, "");
 	const signed = await client.sign(url, { method: "GET", aws: { signQuery: true, datetime } });
+	await env.EMAIL_EXPORTS.put(key, bytes, {
+		httpMetadata: {
+			contentType: kind === "pdf" ? "application/pdf" : "application/octet-stream",
+			contentDisposition: "attachment; filename*=UTF-8''" + encoded,
+			cacheControl: "private, no-store",
+		},
+	});
 	return transferSchema.parse({
 		url: signed.url,
 		method: "GET",
@@ -77,7 +78,10 @@ async function upload(env: Env, kind: "pdf" | "attachments", bytes: Buffer, file
 
 export async function deliverAttachment(env: Env, file: Attachment, mode: "transfer" | "base64") {
 	const { bytes, ...metadata } = file;
-	if (mode === "base64") return { ...metadata, contentBase64: bytes.toString("base64") };
+	if (mode === "base64") {
+		assertInlineAttachmentSize(bytes.byteLength);
+		return { ...metadata, contentBase64: bytes.toString("base64") };
+	}
 	try {
 		return {
 			...metadata,

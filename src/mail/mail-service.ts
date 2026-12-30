@@ -13,6 +13,7 @@ import {
 	type RenderEmailPdfOptions,
 } from "./pdf";
 import { configuredSender, isAccountAddress } from "./sender";
+import { assertDraft, usesMicrosoftOAuthRefresh } from "./safety.ts";
 
 interface CreateDraftInput extends Omit<DraftInput, "to" | "subject"> {
 	accountId?: string;
@@ -671,8 +672,7 @@ export class MailService {
 		const account = await this.authorizedAccount(input.accountId);
 		return this.withImap(input.accountId, async (session) => {
 			const existing = await session.getMessage(input.folder, input.uid);
-			if (!existing.flags.some((flag) => flag.toLowerCase() === "\\draft"))
-				throw new Error(`Message UID ${input.uid} is not marked as an IMAP draft`);
+			assertDraft(existing.flags);
 			const parsed = await simpleParser(Buffer.from(existing.source));
 			const existingFrom = parsed.from?.value;
 			if (
@@ -718,6 +718,7 @@ export class MailService {
 				`SMTP is not configured for account ${account.name}; sending email is unavailable`,
 			);
 		const draft = await this.withImap(accountId, (session) => session.getMessage(folder, uid));
+		assertDraft(draft.flags);
 		const result = await new NativeSmtpSession(account).sendRaw(draft.source);
 		let sentSaved = true;
 		let sentLocation: { folder: string; uid: number } | undefined;
@@ -740,7 +741,7 @@ export class MailService {
 		}
 		let draftDeleted = true;
 		try {
-			await this.withImap(accountId, (session) => session.delete(folder, uid));
+			await this.withImap(accountId, (session) => session.deleteSentDraft(folder, uid));
 		} catch (error) {
 			draftDeleted = false;
 			console.error({
@@ -807,7 +808,12 @@ export class MailService {
 
 	private async authorizedAccount(accountId?: string): Promise<MailAccount> {
 		const account = await this.store.get(accountId);
-		if (account.auth.type !== "oauth2" || !account.auth.refreshToken || !account.auth.clientId)
+		if (
+			account.auth.type !== "oauth2" ||
+			!usesMicrosoftOAuthRefresh(account) ||
+			!account.auth.refreshToken ||
+			!account.auth.clientId
+		)
 			return account;
 		if (account.auth.expiresAt && account.auth.expiresAt > Date.now() + 60_000) return account;
 		const endpoint = `https://login.microsoftonline.com/${account.auth.tenant ?? "consumers"}/oauth2/v2.0/token`;

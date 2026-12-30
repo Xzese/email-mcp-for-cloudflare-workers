@@ -835,7 +835,7 @@ export class MyMCP extends McpAgent<MailEnv> {
 			["email_get_message_attachment"],
 			{
 				description:
-					"Get, retrieve, open, or download one attachment from a message. Requires accountId when needed, exact folder path, IMAP UID, and attachmentIndex returned by email_get_message. Returns attachment metadata and a five-minute presigned R2 GET URL in transfer.url (anyone with the URL can download) or contentBase64 with delivery=base64. Default transfer delivery temporarily stores the attachment in private R2. Never log the URL. Do not use to get message text, HTML, or to search for messages.",
+					"Get, retrieve, open, or download one attachment from a message. Requires accountId when needed, exact folder path, IMAP UID, and attachmentIndex returned by email_get_message. Returns attachment metadata and a five-minute presigned R2 GET URL in transfer.url (anyone with the URL can download) or contentBase64 with delivery=base64 (up to 4 MiB decoded). Both modes require the full MIME message to fit the 12 MiB IMAP limit. Default transfer delivery temporarily stores the attachment in private R2. Never log the URL. Do not use to get message text, HTML, or to search for messages.",
 				inputSchema: {
 					...accountSelector,
 					delivery,
@@ -1280,7 +1280,7 @@ export class MyMCP extends McpAgent<MailEnv> {
 			["email_delete_messages_permanently"],
 			{
 				description:
-					"Permanently delete, expunge, or remove one message or a batch from one account and folder. Requires folder and IMAP UID values from search/get/thread results. Dangerous side effect: marks messages deleted and expunges them; use email_move_messages_to_trash for normal deletion.",
+					"Permanently delete, expunge, or remove one message or a batch from one account and folder. Requires folder, IMAP UID values from search/get/thread results, and server IMAP UIDPLUS support. Dangerous side effect: marks messages deleted and expunges them; use email_move_messages_to_trash for normal deletion.",
 				inputSchema: {
 					...accountSelector,
 					folder: z
@@ -1453,7 +1453,7 @@ export class MyMCP extends McpAgent<MailEnv> {
 			["email_update_message_draft"],
 			{
 				description:
-					"Edit, update, or replace an existing IMAP draft without sending it. Requires draft folder and draft IMAP UID returned by email_create_message_draft, email_create_forward_draft, email_update_message_draft, or search results for drafts. Side effect: replaces the draft and returns its From address, Message-ID, new draft folder, and IMAP UID. Omitted from preserves the existing sender; set from to change it to an address from email_list_accounts. Do not use for non-draft messages or to send; use email_send_draft to send.",
+					"Edit, update, or replace an existing IMAP draft without sending it. Requires IMAP UIDPLUS, the draft flag without the deleted flag, and the draft folder and UID returned by email_create_message_draft, email_create_forward_draft, email_update_message_draft, or search results for drafts. Side effect: replaces the draft and returns its From address, Message-ID, new draft folder, and IMAP UID. Omitted from preserves the existing sender; set from to change it to an address from email_list_accounts. Do not use for non-draft messages or to send; use email_send_draft to send.",
 				inputSchema: {
 					...accountSelector,
 					from: draftFromSchema,
@@ -1513,7 +1513,7 @@ export class MyMCP extends McpAgent<MailEnv> {
 			["email_send_draft"],
 			{
 				description:
-					"Send an existing draft email using SMTP with its saved From address as the SMTP sender; the address must still be configured on the account. Returns the From address, accepted/rejected recipients, message ID when available, and sent-copy/draft-cleanup status. Changing defaultFrom does not change existing drafts; use email_update_message_draft with from first when needed. Requires draft folder and draft IMAP UID returned by email_create_message_draft, email_create_forward_draft, or email_update_message_draft. Side effects: sends the message, appends a copy to the IMAP Sent folder when possible, and deletes the draft after SMTP accepts it. Do not use to compose or edit a draft.",
+					"Send an existing draft email using SMTP with its saved From address as the SMTP sender; the address must still be configured on the account and the message must be marked as an IMAP draft without the deleted flag. Returns the From address, accepted/rejected recipients, message ID when available, and sent-copy/draft-cleanup status. Changing defaultFrom does not change existing drafts; use email_update_message_draft with from first when needed. Requires draft folder and draft IMAP UID returned by email_create_message_draft, email_create_forward_draft, or email_update_message_draft. Side effects: sends the message, checks Gmail's automatic Sent copy for Gmail IMAP/SMTP accounts or appends a copy for other accounts, and attempts to delete the draft after SMTP accepts it (cleanup requires IMAP UIDPLUS). Do not use to compose or edit a draft. If delivery status is unknown, do not retry automatically; verify Sent Items and recipient delivery first. Never resend an accepted message even if sentSaved or draftDeleted is false.",
 				inputSchema: {
 					...accountSelector,
 					folder: z
@@ -1535,11 +1535,17 @@ export class MyMCP extends McpAgent<MailEnv> {
 					accountId: z.string(),
 					folder: z.string(),
 					uid: z.number().int(),
-					sentSaved: z.boolean(),
+					sentSaved: z
+						.boolean()
+						.describe(
+							"Whether the Sent copy was saved or confirmed. Gmail indexing may be delayed.",
+						),
 					sentFolder: z.string().optional(),
 					sentUid: z.number().int().optional(),
 					sentError: z.string().optional(),
-					draftDeleted: z.boolean(),
+					draftDeleted: z
+						.boolean()
+						.describe("Whether the draft UID was confirmed absent after cleanup."),
 				},
 				annotations: titled("Send Email Draft", remoteSend),
 			},

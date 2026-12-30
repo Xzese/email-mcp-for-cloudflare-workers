@@ -1,5 +1,12 @@
 import { connect } from "cloudflare:sockets";
 import { decodeHeaderWords } from "./mime";
+import {
+	assertImapCommandLine,
+	assertImapLiteralSize,
+	MAX_IMAP_LINE_BYTES,
+	quoteImap,
+	requireUidPlus,
+} from "./safety.ts";
 import type { MailAccount } from "./types";
 
 interface ImapResponse {
@@ -45,8 +52,9 @@ export class NativeImapSession {
 	private socket?: Socket;
 	private reader?: ReadableStreamDefaultReader<Uint8Array>;
 	private writer?: WritableStreamDefaultWriter<Uint8Array>;
-	private buffered = new Uint8Array();
+	private buffered: Uint8Array = new Uint8Array();
 	private tag = 0;
+	private broken = false;
 
 	constructor(private account: MailAccount) {}
 
@@ -195,12 +203,16 @@ export class NativeImapSession {
 	): Promise<{ source: Uint8Array; flags: string[] }> {
 		await this.select(folder, true);
 		const responses = await this.command(`UID FETCH ${uid} (UID FLAGS BODY.PEEK[])`);
-		const fetch = responses.find((response) => response.literal);
-		if (!fetch?.literal) throw new Error(`Message UID ${uid} not found`);
-		return {
-			source: fetch.literal,
-			flags: parseFlags(responses.map(({ line }) => line).join(" ")),
-		};
+		// Unsolicited FETCH updates may describe other messages. Only trust flags
+		// from the response carrying this UID's body, including its literal tail.
+		for (const [index, response] of responses.entries()) {
+			if (!response.literal || !/^\* \d+ FETCH \(/i.test(response.line)) continue;
+			const tail = responses[index + 1]?.line ?? "";
+			const fields = response.line + (/^[ )]/.test(tail) ? tail : "");
+			if (Number(fields.match(/\bUID (\d+)\b/i)?.[1]) === uid)
+				return { source: response.literal, flags: parseFlags(fields) };
+		}
+		throw new Error(`Message UID ${uid} not found`);
 	}
 
 	async createDraft(
@@ -225,6 +237,22 @@ export class NativeImapSession {
 	): Promise<{ folder: string; uid: number }> {
 		const sent = findSentFolder(await this.listFolders());
 		if (!sent) throw new Error("The account does not advertise a Sent folder");
+		if (
+			/^imap\.(gmail|googlemail)\.com$/i.test(this.account.imap.host) &&
+			/^smtp\.(gmail|googlemail)\.com$/i.test(this.account.smtp?.host ?? "")
+		) {
+			// Gmail SMTP files its own copy. Never APPEND on an indexing delay.
+			if (!messageId) throw new Error("Cannot verify Gmail Sent copy without a Message-ID");
+			const { messages } = await this.search({
+				folder: sent.path,
+				messageId,
+				deleted: "not_deleted",
+				limit: 5,
+			});
+			const copy = messages.find((message) => message.messageId === messageId);
+			if (!copy) throw new Error("Gmail Sent copy not yet confirmed; do not resend");
+			return { folder: sent.path, uid: copy.uid };
+		}
 		const appendedUid = await this.appendMessage(
 			sent.path,
 			["\\Seen"],
@@ -244,33 +272,50 @@ export class NativeImapSession {
 	): Promise<number> {
 		const tag = `A${String(++this.tag).padStart(4, "0")}`;
 		const flagList = flags.length ? ` (${flags.join(" ")})` : "";
-		await this.writer!.write(
-			new TextEncoder().encode(
-				`${tag} APPEND ${quote(folder)}${flagList} {${source.byteLength}}\r\n`,
-			),
-		);
-		const continuation = decode(
-			await withTimeout(this.readLine(), 20_000, "IMAP APPEND continuation timed out"),
-		);
-		if (!continuation.startsWith("+"))
-			throw new Error(`IMAP APPEND failed: ${redact(continuation)}`);
-		const payload = new Uint8Array(source.byteLength + 2);
-		payload.set(source);
-		payload.set([13, 10], source.byteLength);
-		await this.writer!.write(payload);
+		let completed = false;
 		let appendedUid: number | undefined;
-		while (true) {
-			const line = decode(
-				await withTimeout(this.readLine(), 30_000, "IMAP APPEND timed out"),
+		try {
+			await withTimeout(
+				this.writer!.write(
+					new TextEncoder().encode(
+						`${tag} APPEND ${quote(folder)}${flagList} {${source.byteLength}}\r\n`,
+					),
+				),
+				20_000,
+				"IMAP APPEND command write timed out",
 			);
-			if (!line.startsWith(`${tag} `)) continue;
-			const status = line
-				.slice(tag.length + 1)
-				.split(" ", 1)[0]
-				.toUpperCase();
-			if (status !== "OK") throw new Error(`IMAP APPEND failed: ${redact(line)}`);
-			appendedUid = Number(line.match(/APPENDUID \d+ (\d+)/i)?.[1]) || undefined;
-			break;
+			const continuation = decode(
+				await withTimeout(this.readLine(), 20_000, "IMAP APPEND continuation timed out"),
+			);
+			if (!continuation.startsWith("+")) {
+				completed = continuation.startsWith(`${tag} `);
+				throw new Error(`IMAP APPEND failed: ${redact(continuation)}`);
+			}
+			const payload = new Uint8Array(source.byteLength + 2);
+			payload.set(source);
+			payload.set([13, 10], source.byteLength);
+			await withTimeout(
+				this.writer!.write(payload),
+				60_000,
+				"IMAP APPEND payload write timed out",
+			);
+			while (true) {
+				const line = decode(
+					await withTimeout(this.readLine(), 30_000, "IMAP APPEND timed out"),
+				);
+				if (!line.startsWith(`${tag} `)) continue;
+				completed = true;
+				const status = line
+					.slice(tag.length + 1)
+					.split(" ", 1)[0]
+					.toUpperCase();
+				if (status !== "OK") throw new Error(`IMAP APPEND failed: ${redact(line)}`);
+				appendedUid = Number(line.match(/APPENDUID \d+ (\d+)/i)?.[1]) || undefined;
+				break;
+			}
+		} catch (error) {
+			if (!completed) this.broken = true;
+			throw error;
 		}
 		if (!appendedUid && messageId) {
 			await this.select(folder, true);
@@ -290,6 +335,8 @@ export class NativeImapSession {
 		source: Uint8Array,
 		messageId: string,
 	): Promise<{ folder: string; uid: number }> {
+		// Check before APPEND so unsupported servers do not create duplicate drafts.
+		requireUidPlus(await this.capabilities());
 		const replacement = await this.createDraft(source, messageId);
 		await this.delete(folder, uid);
 		return replacement;
@@ -338,14 +385,23 @@ export class NativeImapSession {
 	async delete(folder: string, uid: number | number[]): Promise<void> {
 		await this.select(folder, false);
 		const uids = uidSet(uid);
+		// Fail closed before marking any message as deleted.
+		requireUidPlus(await this.capabilities());
 		await this.command(`UID STORE ${uids} +FLAGS.SILENT (\\Deleted)`);
-		const capabilities = await this.capabilities();
-		await this.command(capabilities.includes("UIDPLUS") ? `UID EXPUNGE ${uids}` : "EXPUNGE");
+		await this.command(`UID EXPUNGE ${uids}`);
+	}
+
+	async deleteSentDraft(folder: string, uid: number): Promise<void> {
+		await this.delete(folder, uid);
+		// A successful EXPUNGE response alone does not prove the draft disappeared.
+		const responses = await this.command(`UID SEARCH UID ${uid}`);
+		if (!responses.some(({ line }) => /^\* SEARCH\s*$/i.test(line)))
+			throw new Error("Could not confirm removal of the sent draft");
 	}
 
 	async close(): Promise<void> {
 		try {
-			if (this.writer)
+			if (this.writer && !this.broken)
 				await withTimeout(this.command("LOGOUT"), 2_000, "IMAP logout timed out");
 		} catch {
 			// The socket is closed below regardless of logout response.
@@ -418,59 +474,103 @@ export class NativeImapSession {
 	}
 
 	private async command(value: string): Promise<ImapResponse[]> {
+		if (this.broken) throw new Error("IMAP connection is no longer usable");
+		assertImapCommandLine(value);
 		const tag = `A${String(++this.tag).padStart(4, "0")}`;
-		await this.writer!.write(new TextEncoder().encode(`${tag} ${value}\r\n`));
+		const deadline = Date.now() + 60_000;
+		const timeoutMessage = `IMAP command timed out: ${value.split(" ")[0]}`;
+		const wait = <T>(operation: () => Promise<T>): Promise<T> => {
+			const remaining = deadline - Date.now();
+			if (remaining <= 0) throw new Error(timeoutMessage);
+			return withTimeout(operation(), remaining, timeoutMessage);
+		};
 		const responses: ImapResponse[] = [];
-		while (true) {
-			const line = decode(
-				await withTimeout(
-					this.readLine(),
-					30_000,
-					`IMAP command timed out: ${value.split(" ")[0]}`,
-				),
-			);
-			if (line.startsWith(`${tag} `)) {
-				const status = line
-					.slice(tag.length + 1)
-					.split(" ", 1)[0]
-					.toUpperCase();
-				if (status !== "OK")
-					throw new Error(`IMAP ${value.split(" ")[0]} failed: ${redact(line)}`);
-				return responses;
+		let totalLiteralBytes = 0;
+		let responseBytes = 0;
+		let completed = false;
+		try {
+			await wait(() => this.writer!.write(new TextEncoder().encode(`${tag} ${value}\r\n`)));
+			while (true) {
+				const bytes = await wait(() => this.readLine());
+				responseBytes += bytes.length + 2;
+				if (responseBytes > 4 * MAX_IMAP_LINE_BYTES || responses.length >= 50_000)
+					throw new Error("IMAP response exceeds the metadata safety limit");
+				const line = decode(bytes);
+				if (line.startsWith(`${tag} `)) {
+					completed = true;
+					const status = line
+						.slice(tag.length + 1)
+						.split(" ", 1)[0]
+						.toUpperCase();
+					if (status !== "OK")
+						throw new Error(`IMAP ${value.split(" ")[0]} failed: ${redact(line)}`);
+					return responses;
+				}
+				const literal = line.match(/\{(\d+)\}$/);
+				const response: ImapResponse = { line };
+				if (literal) {
+					const length = Number(literal[1]);
+					assertImapLiteralSize(totalLiteralBytes + length);
+					totalLiteralBytes += length;
+					response.literal = await wait(() => this.readBytes(length));
+				}
+				responses.push(response);
 			}
-			const literalSize = Number(line.match(/\{(\d+)\}$/)?.[1]);
-			const response: ImapResponse = { line };
-			if (Number.isFinite(literalSize)) response.literal = await this.readBytes(literalSize);
-			responses.push(response);
+		} catch (error) {
+			// A timed-out or truncated read may leave the stream desynchronized; skip LOGOUT.
+			if (!completed) this.broken = true;
+			throw error;
 		}
 	}
 
 	private async readLine(): Promise<Uint8Array> {
+		// Grow geometrically and scan each fragment once, including a split CRLF.
+		let line = new Uint8Array();
+		let used = 0;
 		while (true) {
-			const newline = findCrlf(this.buffered);
-			if (newline >= 0) {
-				const line = this.buffered.slice(0, newline);
-				this.buffered = this.buffered.slice(newline + 2);
-				return line;
+			if (!this.buffered.length) {
+				const { done, value } = await this.reader!.read();
+				if (done) throw new Error("IMAP server closed the connection");
+				this.buffered = value;
 			}
-			await this.readChunk();
+			const chunk = this.buffered;
+			const split = used > 0 && line[used - 1] === 13 && chunk[0] === 10;
+			const newline = split ? -1 : findCrlf(chunk);
+			const count = split ? 0 : newline >= 0 ? newline : chunk.length;
+			const size = used + count;
+			const trailingCr = split || (newline < 0 && chunk[count - 1] === 13);
+			if (size > MAX_IMAP_LINE_BYTES + (trailingCr ? 1 : 0))
+				throw new Error("IMAP response line exceeds the safety limit");
+			if (size > line.length) {
+				const grown = new Uint8Array(Math.max(size, line.length * 2));
+				grown.set(line);
+				line = grown;
+			}
+			line.set(chunk.subarray(0, count), used);
+			used = size;
+			if (split || newline >= 0) {
+				this.buffered = chunk.subarray(split ? 1 : count + 2);
+				return line.subarray(0, split ? used - 1 : used);
+			}
+			this.buffered = new Uint8Array();
 		}
 	}
 
 	private async readBytes(length: number): Promise<Uint8Array> {
-		while (this.buffered.length < length) await this.readChunk();
-		const value = this.buffered.slice(0, length);
-		this.buffered = this.buffered.slice(length);
-		return value;
-	}
-
-	private async readChunk(): Promise<void> {
-		const { done, value } = await this.reader!.read();
-		if (done) throw new Error("IMAP server closed the connection");
-		const joined = new Uint8Array(this.buffered.length + value.length);
-		joined.set(this.buffered);
-		joined.set(value, this.buffered.length);
-		this.buffered = joined;
+		assertImapLiteralSize(length);
+		const result = new Uint8Array(length);
+		let offset = Math.min(length, this.buffered.length);
+		result.set(this.buffered.subarray(0, offset));
+		this.buffered = this.buffered.slice(offset);
+		while (offset < length) {
+			const { done, value } = await this.reader!.read();
+			if (done) throw new Error("IMAP server closed the connection");
+			const count = Math.min(length - offset, value.length);
+			result.set(value.subarray(0, count), offset);
+			offset += count;
+			if (count < value.length) this.buffered = value.slice(count);
+		}
+		return result;
 	}
 }
 
@@ -550,9 +650,7 @@ function decode(value: Uint8Array): string {
 	return new TextDecoder().decode(value);
 }
 
-function quote(value: string): string {
-	return `"${value.replace(/(["\\])/g, "\\$1")}"`;
-}
+const quote = quoteImap;
 
 function uidSet(uid: number | number[]): string {
 	const uids = [...new Set(Array.isArray(uid) ? uid : [uid])];

@@ -1,3 +1,4 @@
+import { AwsClient } from "aws4fetch";
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
@@ -118,4 +119,31 @@ test("partial R2 errors retain order, prior errors and correct counts without ex
 	assert.equal(result.documents[2].error, "IMAP failure");
 	assert.doesNotMatch(JSON.stringify(result), /contentBase64|internal failure/);
 	assert.ok(result.documents[1].transfer.url);
+});
+test("inline base64 enforces the 4 MiB safety cap while transfer allows larger attachments", async () => {
+	const { env, objects } = fixture();
+	const oversized = {
+		...file,
+		bytes: Buffer.alloc(4 * 1024 * 1024 + 1, 0x41),
+		size: 4 * 1024 * 1024 + 1,
+	};
+	await assert.rejects(
+		() => deliverAttachment(env, oversized, "base64"),
+		/4 MiB inline base64 limit/,
+	);
+	const transferred = await deliverAttachment(env, oversized, "transfer");
+	assert.ok(transferred.transfer.url);
+	assert.equal(objects.size, 1);
+});
+test("signing failure happens before uploading to R2 so no orphaned object is created", async (t) => {
+	const { env, objects } = fixture();
+	const sign = t.mock.method(AwsClient.prototype, "sign", async () => {
+		throw new Error("signing failed");
+	});
+	await assert.rejects(
+		() => deliverAttachment(env, file, "transfer"),
+		/Could not prepare attachment transfer/,
+	);
+	assert.equal(sign.mock.callCount(), 1);
+	assert.equal(objects.size, 0);
 });

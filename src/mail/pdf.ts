@@ -341,6 +341,11 @@ export function prepareEmailHtml(
 		'<html lang="en">',
 		"<head>",
 		'<meta charset="utf-8">',
+		...(loadRemoteImages
+			? []
+			: [
+					`<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data:; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">`,
+				]),
 		`<title>${escapeHtml(parsed.subject || "Email")}</title>`,
 		"<style>",
 		BASE_PRINT_CSS,
