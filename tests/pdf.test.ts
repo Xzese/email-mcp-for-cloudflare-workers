@@ -208,6 +208,7 @@ test("prepareEmailHtml strips trackers, scripts, fonts, and SSRF while keeping r
 	assert.equal(prepared.trackersRemoved, 6);
 
 	// Legitimate content preserved and normalized
+	assert.doesNotMatch(prepared.html, /http-equiv="Content-Security-Policy"/);
 	assert.match(prepared.html, /https:\/\/cdn\.example\.com\/receipt-logo\.png/);
 	assert.doesNotMatch(prepared.html, /loading="lazy"/);
 	assert.match(prepared.html, /data:image\/png;base64,iVBORw0KGgo=/);
@@ -246,6 +247,10 @@ test("prepareEmailHtml with loadRemoteImages: false blocks external images and e
 	assert.equal(prepared.hasExternalResources, false);
 	assert.equal(prepared.remoteImagesBlocked, 1);
 	assert.equal(prepared.trackersRemoved, 1);
+	assert.match(
+		prepared.html,
+		/<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data:; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">/,
+	);
 	assert.doesNotMatch(prepared.html, /cdn\.example\.com\/logo\.png/);
 	assert.doesNotMatch(prepared.html, /<header class="email-header-card">/);
 

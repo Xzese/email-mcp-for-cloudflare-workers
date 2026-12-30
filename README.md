@@ -444,6 +444,9 @@ and `UIDVALIDITY` values for one folder.
 
 `email_get_message` includes a zero-based `attachmentIndex` for every attachment. Pass the folder, IMAP UID,
 and index to `email_get_message_attachment` to prepare a [file transfer](#file-transfers).
+Both delivery modes fetch the full MIME message, including encoding overhead. IMAP limits each command
+to 12 MiB of literals, 1 MiB per line, 4 MiB of response metadata and 50,000 lines. Inline `delivery: "base64"` attachment
+responses are capped at 4 MiB of decoded bytes (use `delivery: "transfer"` for larger attachments).
 
 `email_export_message_pdf` renders one email message or a batch of up to 20 messages to PDF
 documents via Cloudflare Browser Run (`BROWSER` binding). Supply `uid` (one IMAP UID or up to 20
@@ -475,7 +478,8 @@ IMAP Archive folder, or the provider all-mail folder when that is the advertised
 
 Use `email_move_messages_to_trash` for normal deletion; it moves up to 100 messages to the folder advertised with
 the IMAP `\Trash` special-use flag. `email_delete_messages_permanently` permanently marks and expunges up to 100
-messages by IMAP UID and should only be used when permanent deletion is intended.
+messages by IMAP UID and should only be used when permanent deletion is intended. Targeted permanent deletion
+requires IMAP `UIDPLUS` support; servers without it fail closed before setting `\Deleted`.
 
 Draft creation (including replies and forwards) uses `defaultFrom` unless you supply `from` to
 select the login email or a configured alias. All draft tools return the saved `from` address.
@@ -487,10 +491,15 @@ Automatically derived reply and reply-all recipients exclude the login email and
 aliases; explicit recipient overrides are respected.
 
 Sending is a two-step workflow: call `email_create_message_draft`, then pass its returned `folder` and
-IMAP UID field `uid` to `email_send_draft`. After SMTP accepts the message, the server appends a copy to the IMAP Sent
-folder and then removes the draft. A Sent append failure is reported as `sentSaved: false`, and a
-cleanup failure is reported as `draftDeleted: false`, without reporting the already accepted send
-as failed.
+IMAP UID field `uid` to `email_send_draft`. Only messages marked `\Draft` without `\Deleted` can be sent or edited.
+Editing and post-send draft cleanup require `UIDPLUS`. Without it, sending can still succeed and leave
+the draft in place. Do not resend an accepted message if `draftDeleted` is false.
+After SMTP acceptance, Gmail IMAP/SMTP accounts look up Gmail's automatic Sent copy by Message-ID
+instead of appending a duplicate. Other accounts append a copy to Sent. `sentSaved: false` means
+the copy could not be saved or confirmed (including delayed Gmail indexing). The server then attempts
+draft cleanup and reports `draftDeleted: false` if it cannot confirm the UID is gone, even if marked `\Deleted`,
+without reporting the already accepted send as failed. If SMTP delivery status is reported as unknown after message
+data transmission, do not retry automatically; verify Sent Items and recipient delivery first.
 
 Draft attachments use native MIME encoding. Pass up to 20 attachments as `attachments`, each
 with `filename`, `contentType`, and `contentBase64`. The base64 value must contain the raw file

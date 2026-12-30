@@ -3,6 +3,13 @@ import type { MailAccount, ServerConfig } from "./types";
 import { simpleParser } from "mailparser";
 import { Buffer } from "node:buffer";
 import { configuredSender } from "./sender";
+import {
+	classifySmtpDataFailure,
+	redactSmtpAuthentication,
+	SmtpDeliveryUnknownError,
+	SmtpResponseError,
+	stripBccHeader,
+} from "./safety.ts";
 
 export { buildDraftMessage, type DraftInput } from "./mime";
 
@@ -20,8 +27,8 @@ export class NativeSmtpSession {
 	}
 
 	async testConnection() {
-		await this.open();
 		try {
+			await this.open();
 			await this.handshakeAndAuthenticate();
 			return { connected: true };
 		} finally {
@@ -41,19 +48,31 @@ export class NativeSmtpSession {
 			.filter((value, index, values) => values.indexOf(value) === index);
 		if (recipients.length === 0) throw new Error("Draft has no recipients");
 		const messageId = headers["message-id"] ?? undefined;
-		await this.open();
+		const outgoing = stripBccHeader(raw).replace(/\r?\n/g, "\r\n").replace(/^\./gm, "..");
+		let dataStarted = false;
+		let deliveryUncertain = false;
 		try {
+			await this.open();
 			await this.handshakeAndAuthenticate();
 			await this.command(`MAIL FROM:<${from}>`, [250]);
 			for (const recipient of recipients)
 				await this.command(`RCPT TO:<${recipient}>`, [250, 251]);
 			await this.command("DATA", [354]);
-			const outgoing = stripBcc(raw).trimEnd().replace(/^\./gm, "..");
-			await this.write(`${outgoing}\r\n.\r\n`);
+			dataStarted = true;
+			await this.write(`${outgoing}${outgoing.endsWith("\r\n") ? "" : "\r\n"}.\r\n`);
 			await this.expect(undefined, [250]);
+			dataStarted = false;
 			return { messageId, from, accepted: recipients, rejected: [] as string[] };
+		} catch (error) {
+			if (dataStarted) {
+				const classified = classifySmtpDataFailure(error);
+				if (classified instanceof SmtpDeliveryUnknownError) deliveryUncertain = true;
+				throw classified;
+			}
+			throw error;
 		} finally {
-			await this.quit();
+			if (deliveryUncertain) await this.socket?.close().catch(() => undefined);
+			else await this.quit();
 		}
 	}
 
@@ -77,7 +96,7 @@ export class NativeSmtpSession {
 
 	private async quit(): Promise<void> {
 		try {
-			await this.command("QUIT", [221]);
+			if (this.writer) await this.command("QUIT", [221]);
 		} catch {
 			// Close the socket even when the server has already disconnected.
 		}
@@ -102,14 +121,16 @@ export class NativeSmtpSession {
 	}
 
 	private async authenticate(): Promise<void> {
-		if (this.account.auth.type === "oauth2") {
-			const payload = `user=${this.account.email}\x01auth=Bearer ${this.account.auth.accessToken}\x01\x01`;
-			await this.command(`AUTH XOAUTH2 ${btoa(payload)}`, [235]);
-			return;
-		}
-		await this.command("AUTH LOGIN", [334]);
-		await this.command(btoa(this.account.email), [334]);
-		await this.command(btoa(this.account.auth.password), [235]);
+		await redactSmtpAuthentication(async () => {
+			if (this.account.auth.type === "oauth2") {
+				const payload = `user=${this.account.email}\x01auth=Bearer ${this.account.auth.accessToken}\x01\x01`;
+				await this.command(`AUTH XOAUTH2 ${btoa(payload)}`, [235]);
+				return;
+			}
+			await this.command("AUTH LOGIN", [334]);
+			await this.command(btoa(this.account.email), [334]);
+			await this.command(btoa(this.account.auth.password), [235]);
+		});
 	}
 
 	private async command(value: string, expected: number[]): Promise<string[]> {
@@ -118,7 +139,11 @@ export class NativeSmtpSession {
 	}
 
 	private async write(value: string): Promise<void> {
-		await this.writer!.write(new TextEncoder().encode(value));
+		await withTimeout(
+			this.writer!.write(new TextEncoder().encode(value)),
+			60_000,
+			"SMTP write timed out",
+		);
 	}
 
 	private async expect(command: string | undefined, expected: number[]): Promise<string[]> {
@@ -130,12 +155,13 @@ export class NativeSmtpSession {
 				`SMTP ${command ?? "greeting"} timed out`,
 			);
 			lines.push(line);
-			const match = line.match(/^(\d{3})([ -])/);
+			const match = line.match(/^(\d{3})([ -]|$)/);
 			if (!match) continue;
 			if (match[2] === "-") continue;
 			const code = Number(match[1]);
 			if (!expected.includes(code))
-				throw new Error(
+				throw new SmtpResponseError(
+					code,
 					`SMTP ${command ?? "connection"} failed (${code}): ${line.slice(4, 300)}`,
 				);
 			return lines;
@@ -204,10 +230,6 @@ function splitAddressHeader(value: string): string[] {
 	}
 	if (entry.trim()) entries.push(entry.trim());
 	return entries;
-}
-
-function stripBcc(source: string): string {
-	return source.replace(/^Bcc:.*(?:\r?\n[ \t].*)*\r?\n/gim, "");
 }
 
 async function withTimeout<T>(
